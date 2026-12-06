@@ -12,7 +12,7 @@ Android app that appears as **Send to NAS** in Android's standard **Share** dial
 | Selected text / message | UTF-8 `shared_text.txt`, containing the shared text |
 | Image with a shared text caption | Image plus a separate `shared_text.txt` |
 
-Each filename is prefixed with a timestamp and random identifier to avoid overwriting similarly named files. The folder defaults to `\\NAS-IP\hdd\copy`.
+Each uploaded filename is prefixed with a timestamp and random identifier to avoid overwriting similarly named files. Files downloaded from the NAS browser use the selected download folder and only add a numbered suffix if that folder already contains the same name. The upload destination defaults to `\\NAS-IP\hdd\copy`.
 
 ### Setup
 
@@ -36,7 +36,7 @@ Repeat step 5 from Chrome, a file manager, PDF viewer, text selection, etc. You 
 **Installing APKs from the NAS (v1.2.1):** Tap an APK file. The app downloads it to its cache and launches the Android package installer directly, without the generic app chooser. On Android 8+ the first attempt may ask you to allow **Send to NAS** under **Install unknown apps**; this is a per-app setting. Return to NAS Uploader to resume the install. If the system or device policy blocks unknown-source installs, the app cannot bypass that protection. The FileProvider grants temporary read access to the installer; installation still requires your confirmation.
 
 
-Tap **Open folder** to browse photos and files in an icon grid (default) or detailed list. The **List / Icons** toggle remembers your choice. Photos, supported videos and small PDFs show cached previews where possible; other files display type icons. Large videos use icons to avoid downloading large files for thumbnails. Tap a folder to navigate, or a file to open it.
+Tap **Open folder** to browse photos and files in an icon grid (default) or detailed list. The **List / Icons** toggle remembers your choice. Photos, supported videos and small PDFs show cached previews where possible; other files display type icons. Large videos use icons to avoid downloading large files for thumbnails. Tap a folder to navigate, tap a file to open it, or long-press a file to download it to the folder selected in **Settings**. Subfolders stay grouped first; files are listed newest modified first.
 
 Tap **Open folder** to list the configured NAS destination. Tap a subfolder to browse it, use **Up one folder** to return, or **Refresh** to reload. Tap a file to download a copy into the app cache and choose an installed Android app to open it. Opening large files requires enough free phone storage and a working NAS connection. Cached copies remain until Android clears the cache or you clear it in Android app settings. Changes made by another app are not uploaded back to the NAS. Windows programs cannot run on Android; supported files open with compatible installed apps.
 
@@ -57,10 +57,19 @@ To copy web links, first arrange for a **web server or NAS sharing service** to 
 ### Current limitations
 
 * **Uploads run while the upload Activity stays alive.** Keep the screen open until upload completes (the screen is kept awake). Android may cancel transfers if it kills the app or the user swipes it away. Failed transfers can be retried; partially written files are deleted on a normal failure. There is no persistent offline queue or background resumable transfer in this v1.
+* Upload and download status lines show transferred bytes, current speed and estimated remaining time when the file size is known. The estimate is based on the recent transfer rate and can change on slow or busy SMB connections.
 * No recursive folder uploading — the Share dialog provides files. Webpage sharing stores the title/URL as text, **not** an offline HTML snapshot of the website.
 * A malicious/broken third-party content provider may deny access to a URI even when sharing it. App displays the error.
 * Some OEM share menus may require selecting **More** to show all available share targets.
 * Very large files require reliable Wi-Fi and enough time with the upload screen active.
+
+### Changes in v1.3.0 (version code 7)
+
+* Added live transfer speed and estimated remaining time for uploads and downloads.
+* NAS browser folders now list files newest-modified first.
+* Long-press a NAS file to download it instead of opening it.
+* Added **Settings > Choose download folder** using Android's Storage Access Framework; no all-files storage permission is requested.
+* Download filenames keep the original name where possible and add ` (1)`, ` (2)` … only when needed.
 
 ### Changes in v1.2.3 (version code 6)
 
@@ -86,7 +95,8 @@ Then use `./gradlew assembleDebug` (or `gradlew.bat assembleDebug` on Windows). 
 * `SettingsActivity.kt`: UI for IP, login, share path, link base and connection test
 * `SettingsStore.kt`: validated NAS settings and Keystore AES/GCM encrypted password
 * `IncomingShare.kt`: EXTRA_STREAM / ClipData / EXTRA_TEXT parsing and document metadata
-* `SmbUploader.kt`: SMBJ client; folder creation, upload, cleanup and URL creation
+* `SmbUploader.kt`: SMBJ client; folder creation, upload/download progress, cleanup and URL creation
 * `FileNaming.kt`: filename sanitization, unique naming and link construction
+* `TransferMeter.kt`, `TransferFormatting.kt`: transfer-rate smoothing, ETA and human-readable units
 
 Release builds run unit tests, Android lint and APK assembly in GitHub Actions. NAS/device integration still requires testing on a phone with access to your NAS.

@@ -14,6 +14,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.provider.Settings
 import android.util.LruCache
 import android.view.Gravity
@@ -27,8 +29,10 @@ import android.widget.GridView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.core.content.FileProvider
+import androidx.documentfile.provider.DocumentFile
 import java.io.File
 import java.security.MessageDigest
 import java.util.Collections
@@ -44,13 +48,16 @@ class FolderActivity : Activity() {
     private var busy = false
     private var gridMode = true
     private var folderIdentity = ""
+    private var lastProgressAt = 0L
     private lateinit var status: TextView
+    private lateinit var transferProgress: ProgressBar
     private lateinit var list: ListView
     private lateinit var grid: GridView
     private lateinit var up: Button
     private lateinit var refresh: Button
     private lateinit var toggle: Button
     private var pendingApk: File? = null
+    private var pendingDownload: PendingDownload? = null
     private val inFlight = Collections.synchronizedSet(mutableSetOf<String>())
     private val unavailable = Collections.synchronizedSet(mutableSetOf<String>())
     private val thumbnails = object : LruCache<String, Bitmap>(16 * 1024) {
@@ -90,6 +97,16 @@ class FolderActivity : Activity() {
             maxLines = 3
         }
         root.addView(status)
+        transferProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            isIndeterminate = false
+            visibility = View.GONE
+        }
+        root.addView(
+            transferProgress,
+            LinearLayout.LayoutParams(-1, dp(7)).apply { bottomMargin = dp(8) }
+        )
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         up = Button(this).apply {
             text = "Up"
@@ -117,10 +134,24 @@ class FolderActivity : Activity() {
             setPadding(0, dp(8), 0, 0)
             clipToPadding = false
             setOnItemClickListener { _, _, position, _ -> select(entries[position]) }
+            setOnItemLongClickListener { _, _, position, _ ->
+                val entry = entries[position]
+                if (entry.directory) false else {
+                    confirmDownload(entry)
+                    true
+                }
+            }
         }
         list = ListView(this).apply {
             dividerHeight = dp(1)
             setOnItemClickListener { _, _, position, _ -> select(entries[position]) }
+            setOnItemLongClickListener { _, _, position, _ ->
+                val entry = entries[position]
+                if (entry.directory) false else {
+                    confirmDownload(entry)
+                    true
+                }
+            }
         }
         root.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -153,12 +184,20 @@ class FolderActivity : Activity() {
         } else open(entry)
     }
 
-    private fun setBusy(value: Boolean) {
+    private fun setBusy(value: Boolean, showTransferProgress: Boolean = false) {
         busy = value
         list.isEnabled = !value
         grid.isEnabled = !value
         up.isEnabled = !value && segments.isNotEmpty()
         refresh.isEnabled = !value
+        if (value && showTransferProgress) {
+            transferProgress.visibility = View.VISIBLE
+            transferProgress.isIndeterminate = false
+            transferProgress.progress = 0
+        } else if (!value) {
+            transferProgress.isIndeterminate = false
+            transferProgress.visibility = View.GONE
+        }
     }
 
     private fun load() {
@@ -394,16 +433,23 @@ class FolderActivity : Activity() {
     }
 
     private fun open(entry: SmbUploader.Entry) {
-        setBusy(true)
-        status.text = "Downloading " + entry.name + "…"
+        setBusy(true, true)
+        status.text = transferMessage("Downloading", entry.name, 0L, entry.size, 0.0, null)
         val path = segments.toList()
         worker.execute {
             val result = runCatching {
                 val cfg = SettingsStore(applicationContext).load()
                 val directory = File(cacheDir, "opened/" + UUID.randomUUID()).apply { check(mkdirs()) }
                 val file = File(directory, FileNaming.sanitize(entry.name))
-                try { SmbUploader(applicationContext).download(cfg, path, entry.name, file) }
-                catch (e: Exception) { file.delete(); directory.delete(); throw e }
+                try {
+                    SmbUploader(applicationContext).download(cfg, path, entry.name, file, entry.size) { written, expected, speed, remaining ->
+                        publishTransferProgress("Downloading", entry.name, written, expected, speed, remaining)
+                    }
+                } catch (e: Exception) {
+                    file.delete()
+                    directory.delete()
+                    throw e
+                }
                 file
             }
             runOnUiThread {
@@ -439,6 +485,159 @@ class FolderActivity : Activity() {
             status.text = "Cannot open $name: " + SmbUploader.readableError(error)
         }
     }
+
+    private fun confirmDownload(entry: SmbUploader.Entry) {
+        if (busy) return
+        val settings = try { SettingsStore(applicationContext).load() } catch (e: Exception) {
+            status.text = "Cannot read settings: " + SmbUploader.readableError(e)
+            return
+        }
+        val target = displayDownloadFolder(settings.downloadFolder)
+        if (settings.downloadFolder.isBlank()) {
+            pendingDownload = PendingDownload(entry, segments.toList())
+            AlertDialog.Builder(this)
+                .setTitle("No download folder selected")
+                .setMessage("Choose where downloaded files should be saved in Settings.")
+                .setPositiveButton("Open settings") { _, _ -> openDownloadFolderSettings() }
+                .setNegativeButton("Cancel") { _, _ -> pendingDownload = null }
+                .show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Download ${entry.name}?")
+            .setMessage("Save ${readableSize(entry.size)} to: $target")
+            .setPositiveButton("Download") { _, _ ->
+                startDownloadToFolder(entry, segments.toList(), settings.downloadFolder)
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                status.text = "Download canceled for ${entry.name}."
+            }
+            .show()
+    }
+
+    private fun displayDownloadFolder(value: String): String {
+        if (value.isBlank()) return "Not selected"
+        val name = runCatching { DocumentFile.fromTreeUri(applicationContext, Uri.parse(value))?.name }.getOrNull()
+        return if (name.isNullOrBlank()) value else name
+    }
+
+    private fun openDownloadFolderSettings() {
+        @Suppress("DEPRECATION")
+        startActivityForResult(Intent(this, SettingsActivity::class.java), REQUEST_SETTINGS)
+    }
+
+    private fun startDownloadToFolder(entry: SmbUploader.Entry, path: List<String>, treeUri: String) {
+        if (busy) return
+        setBusy(true, true)
+        status.text = transferMessage("Saving", entry.name, 0L, entry.size, 0.0, null)
+        worker.execute {
+            val result = runCatching {
+                val cfg = SettingsStore(applicationContext).load()
+                val tree = DocumentFile.fromTreeUri(applicationContext, Uri.parse(treeUri))
+                    ?: throw IllegalStateException("Selected download folder is unavailable. Choose it again in Settings.")
+                if (!tree.isDirectory) {
+                    throw IllegalStateException("The selected download folder is no longer a folder. Choose it again in Settings.")
+                }
+                val desiredName = uniqueChildName(tree, FileNaming.sanitize(entry.name))
+                val created = tree.createFile(mimeType(entry.name), desiredName)
+                    ?: throw IllegalStateException("Could not create $desiredName in the selected download folder.")
+                val destination = created.uri
+                try {
+                    val output = contentResolver.openOutputStream(destination)
+                        ?: throw IllegalStateException("Could not open the selected download folder for writing.")
+                    SmbUploader(applicationContext).downloadToStream(cfg, path, entry.name, output, entry.size) { written, expected, speed, remaining ->
+                        publishTransferProgress("Saving", entry.name, written, expected, speed, remaining)
+                    }
+                    created.name ?: desiredName
+                } catch (error: Exception) {
+                    runCatching { DocumentsContract.deleteDocument(contentResolver, destination) }
+                    throw error
+                }
+            }
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                setBusy(false)
+                result.fold(
+                    { savedName -> status.text = "Downloaded ${entry.name} as $savedName." },
+                    { status.text = "Cannot download ${entry.name}: " + SmbUploader.readableError(it) }
+                )
+            }
+        }
+    }
+
+    private fun uniqueChildName(tree: DocumentFile, preferred: String): String {
+        if (tree.findFile(preferred) == null) return preferred
+        val stem = preferred.substringBeforeLast('.', preferred)
+        val extension = preferred.substringAfterLast('.', "")
+        var attempt = 1
+        while (attempt < 1000) {
+            val candidate = if (extension.isBlank()) "$stem ($attempt)" else "$stem ($attempt).$extension"
+            if (tree.findFile(candidate) == null) return candidate
+            attempt++
+        }
+        return FileNaming.uniqueName(preferred)
+    }
+
+    private fun mimeType(fileName: String): String {
+        val extension = fileName.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+            ?: "application/octet-stream"
+    }
+
+    private fun publishTransferProgress(
+        prefix: String,
+        name: String,
+        written: Long,
+        expected: Long?,
+        speed: Double,
+        remainingSeconds: Long?
+    ) {
+        val force = written == 0L ||
+            (expected != null && expected > 0L && written >= expected) ||
+            remainingSeconds == 0L
+        if (!force && !shouldPublishProgress()) return
+        runOnUiThread {
+            if (!isDestroyed && !isFinishing) {
+                status.text = transferMessage(prefix, name, written, expected, speed, remainingSeconds)
+                if (expected != null && expected > 0L) {
+                    transferProgress.isIndeterminate = false
+                    transferProgress.max = 100
+                    transferProgress.progress = ((written * 100.0 / expected).toInt()).coerceIn(0, 100)
+                } else {
+                    transferProgress.isIndeterminate = true
+                }
+            }
+        }
+    }
+
+    private fun shouldPublishProgress(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastProgressAt >= 120L) {
+            lastProgressAt = now
+            return true
+        }
+        return false
+    }
+
+    private fun transferMessage(
+        prefix: String,
+        name: String,
+        written: Long,
+        expected: Long?,
+        speed: Double,
+        remainingSeconds: Long?
+    ): String {
+        val progressText = if (expected != null && expected > 0L) {
+            TransferFormatting.bytes(written) + " / " + TransferFormatting.bytes(expected)
+        } else {
+            TransferFormatting.bytes(written)
+        }
+        val speedText = TransferFormatting.speed(speed)
+        val etaText = if (expected != null && expected > 0L) " • " + TransferFormatting.duration(remainingSeconds) + " left" else ""
+        return "$prefix $name ($progressText • $speedText$etaText)"
+    }
+
+    private data class PendingDownload(val entry: SmbUploader.Entry, val segments: List<String>)
 
     /** APK files need a dedicated install intent and permission for this source. */
     private fun installApk(file: File) {
@@ -513,6 +712,22 @@ class FolderActivity : Activity() {
     @Deprecated("System settings return via the Activity result callback")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_SETTINGS) {
+            val download = pendingDownload
+            pendingDownload = null
+            if (download == null) return
+            val folder = try { SettingsStore(applicationContext).load().downloadFolder }
+                catch (e: Exception) {
+                    status.text = "Cannot read download settings: " + SmbUploader.readableError(e)
+                    return
+                }
+            if (folder.isBlank()) {
+                status.text = "No download folder selected."
+            } else {
+                startDownloadToFolder(download.entry, download.segments, folder)
+            }
+            return
+        }
         if (requestCode != REQUEST_INSTALL_SOURCE) return
         val file = pendingApk
         pendingApk = null
@@ -529,6 +744,7 @@ class FolderActivity : Activity() {
 
     companion object {
         private const val REQUEST_INSTALL_SOURCE = 410
+        private const val REQUEST_SETTINGS = 411
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

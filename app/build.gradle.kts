@@ -11,8 +11,8 @@ android {
         applicationId = "sk.nas.shareuploader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.2.3"
+        versionCode = 7
+        versionName = "1.3.0"
     }
 
     compileOptions {
@@ -32,6 +32,7 @@ android {
 
 dependencies {
     implementation("androidx.core:core:1.15.0")
+    implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("com.hierynomus:smbj:0.15.0")
     implementation("org.slf4j:slf4j-nop:2.0.17")
     testImplementation("junit:junit:4.13.2")

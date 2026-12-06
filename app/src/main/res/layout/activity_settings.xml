@@ -33,6 +33,10 @@
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content" style="@style/FieldLabel" android:text="HTTP/HTTPS public link base (optional)" />
         <EditText android:id="@+id/edtBaseUrl" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="https://files.example.com/copy" android:singleLine="true" android:inputType="textUri" />
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="The URL must already point to the same NAS folder, with permissions allowing recipients to access files. The app cannot publish SMB files to the internet." android:textSize="12sp" android:textColor="#657789" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" style="@style/FieldLabel" android:text="Download folder" />
+        <TextView android:id="@+id/txtDownloadFolder" android:layout_width="match_parent" android:layout_height="wrap_content" android:padding="12dp" android:background="#E5EEF7" android:textColor="#214E78" android:textSize="14sp" android:textIsSelectable="true" />
+        <Button android:id="@+id/btnChooseDownloadFolder" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Choose download folder" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Long-press a file in the NAS browser to save it here. Tap still opens a cached copy. Android's folder picker is used, so no all-files permission is needed." android:textSize="12sp" android:textColor="#657789" />
         <Button android:id="@+id/btnSave" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="20dp" android:text="Save settings" />
         <Button android:id="@+id/btnTest" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Test NAS connection" />
         <ProgressBar android:id="@+id/testProgress" android:layout_width="match_parent" android:layout_height="wrap_content" android:visibility="gone" />

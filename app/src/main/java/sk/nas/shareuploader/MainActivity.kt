@@ -144,18 +144,22 @@ class MainActivity : Activity() {
         progress.isIndeterminate = true
         render()
         executor.execute {
-            val outcome = SmbUploader(applicationContext).upload(cfg, batch) { name, index, total, bytes, expected ->
+            val outcome = SmbUploader(applicationContext).upload(cfg, batch) { update ->
                 val now = SystemClock.elapsedRealtime()
-                if (now - lastProgressAt >= 120L || expected == bytes) {
+                val complete = update.expected != null && update.expected > 0L && update.written >= update.expected
+                if (now - lastProgressAt >= 120L || complete) {
                     lastProgressAt = now
                     runOnUiThread {
-                        val readable = if (expected != null && expected > 0) {
-                            "${bytes / 1024} / ${expected / 1024} KiB"
-                        } else "${bytes / 1024} KiB"
-                        status.text = "Uploading $index/$total: $name ($readable)"
-                        progress.isIndeterminate = expected == null || expected <= 0L
+                        status.text = uploadStatus(update)
+                        val percentWritten =
+                            if (update.totalExpected != null && update.totalExpected > 0L) update.totalWritten
+                            else update.written
+                        val percentExpected =
+                            if (update.totalExpected != null && update.totalExpected > 0L) update.totalExpected
+                            else update.expected
+                        progress.isIndeterminate = percentExpected == null || percentExpected <= 0L
                         if (!progress.isIndeterminate) progress.progress =
-                            ((bytes * 100.0 / expected!!).toInt()).coerceIn(0, 100)
+                            ((percentWritten * 100.0 / percentExpected!!).toInt()).coerceIn(0, 100)
                     }
                 }
             }
@@ -174,6 +178,26 @@ class MainActivity : Activity() {
                 render()
             }
         }
+    }
+
+    private fun uploadStatus(update: SmbUploader.Progress): String {
+        val fileProgress = if (update.expected != null && update.expected > 0L) {
+            "${TransferFormatting.bytes(update.written)} / ${TransferFormatting.bytes(update.expected)}"
+        } else {
+            TransferFormatting.bytes(update.written)
+        }
+        val speed = " • " + TransferFormatting.speed(update.bytesPerSecond)
+        val fileEta = if (update.expected != null && update.expected > 0L) {
+            " • " + TransferFormatting.duration(update.secondsRemaining) + " left"
+        } else ""
+        val overall = if (update.totalExpected != null && update.totalExpected > 0L) {
+            val remaining = (update.totalExpected - update.totalWritten).coerceAtLeast(0L)
+            val totalEta = if (update.bytesPerSecond > 0.0 && remaining > 0L) {
+                " • " + TransferFormatting.duration((remaining / update.bytesPerSecond).toLong()) + " total left"
+            } else ""
+            " • total ${TransferFormatting.bytes(update.totalWritten)} / ${TransferFormatting.bytes(update.totalExpected)}$totalEta"
+        } else ""
+        return "Uploading ${update.index}/${update.total}: ${update.name} ($fileProgress$speed$fileEta$overall)"
     }
 
     private fun addressMessage(): String = buildString {

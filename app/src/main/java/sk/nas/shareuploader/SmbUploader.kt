@@ -11,14 +11,37 @@ import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
 import com.hierynomus.smbj.share.DiskShare
+import com.hierynomus.smbj.share.File as RemoteFile
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.util.EnumSet
 import java.util.concurrent.TimeUnit
 
+typealias ByteProgress = (written: Long, expected: Long?, bytesPerSecond: Double, remainingSeconds: Long?) -> Unit
+
+private val NO_PROGRESS: ByteProgress = { _, _, _, _ -> Unit }
+
 /** All methods are blocking: call only from a worker thread. */
 class SmbUploader(private val context: Context) {
-    data class Entry(val name: String, val directory: Boolean, val size: Long)
+    data class Entry(
+        val name: String,
+        val directory: Boolean,
+        val size: Long,
+        val modifiedAt: Long = 0L
+    )
+
+    data class Progress(
+        val name: String,
+        val index: Int,
+        val total: Int,
+        val written: Long,
+        val expected: Long?,
+        val totalWritten: Long,
+        val totalExpected: Long?,
+        val bytesPerSecond: Double,
+        val secondsRemaining: Long?
+    )
 
     private fun folderPath(settings: NasSettings, segments: List<String>): String {
         require(segments.all { FileNaming.isValidSegment(it) }) { "Invalid folder path" }
@@ -28,20 +51,95 @@ class SmbUploader(private val context: Context) {
 
     fun listFolder(settings: NasSettings, segments: List<String>): List<Entry> = withShare(settings) { share ->
         share.list(folderPath(settings, segments)).filter { it.fileName != "." && it.fileName != ".." }
-            .map { Entry(it.fileName,
-                it.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L, it.endOfFile) }
-            .sortedWith(compareBy<Entry> { !it.directory }.thenBy { it.name.lowercase() })
+            .map { info ->
+                Entry(
+                    name = info.fileName,
+                    directory = info.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L,
+                    size = info.endOfFile,
+                    modifiedAt = runCatching { info.lastWriteTime.toEpochMillis() }.getOrDefault(0L)
+                )
+            }
+            .sortedWith(
+                compareBy<Entry> { !it.directory }
+                    .thenByDescending { it.modifiedAt }
+                    .thenBy { it.name.lowercase() }
+            )
     }
 
-    fun download(settings: NasSettings, segments: List<String>, name: String, output: java.io.File) {
+    fun download(
+        settings: NasSettings,
+        segments: List<String>,
+        name: String,
+        output: java.io.File,
+        expectedSize: Long? = null,
+        onProgress: ByteProgress = NO_PROGRESS
+    ) {
         require(FileNaming.isValidSegment(name)) { "Invalid file name" }
         withShare(settings) { share ->
-            val path = folderPath(settings, segments + name)
-            share.openFile(path, EnumSet.of(AccessMask.GENERIC_READ), null,
-                EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ), SMB2CreateDisposition.FILE_OPEN,
-                EnumSet.noneOf(SMB2CreateOptions::class.java)).use { remote ->
-                remote.inputStream.use { source -> output.outputStream().use { source.copyTo(it) } }
+            openRemote(share, settings, segments, name).use { remote ->
+                output.outputStream().use { destination ->
+                    copyRemoteTo(remote, destination, expectedSize, onProgress)
+                }
             }
+        }
+    }
+
+    fun downloadToStream(
+        settings: NasSettings,
+        segments: List<String>,
+        name: String,
+        output: OutputStream,
+        expectedSize: Long? = null,
+        onProgress: ByteProgress = NO_PROGRESS
+    ) {
+        require(FileNaming.isValidSegment(name)) { "Invalid file name" }
+        withShare(settings) { share ->
+            openRemote(share, settings, segments, name).use { remote ->
+                output.use { destination ->
+                    copyRemoteTo(remote, destination, expectedSize, onProgress)
+                }
+            }
+        }
+    }
+
+    private fun openRemote(
+        share: DiskShare,
+        settings: NasSettings,
+        segments: List<String>,
+        name: String
+    ): RemoteFile {
+        val path = folderPath(settings, segments + name)
+        return share.openFile(
+            path,
+            EnumSet.of(AccessMask.GENERIC_READ),
+            null,
+            EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ),
+            SMB2CreateDisposition.FILE_OPEN,
+            EnumSet.noneOf(SMB2CreateOptions::class.java)
+        )
+    }
+
+    private fun copyRemoteTo(
+        remote: RemoteFile,
+        destination: OutputStream,
+        expectedSize: Long?,
+        onProgress: ByteProgress
+    ) {
+        remote.inputStream.use { source ->
+            val meter = TransferMeter()
+            val buffer = ByteArray(64 * 1024)
+            var written = 0L
+            onProgress(written, expectedSize, meter.bytesPerSecond, meter.remainingSeconds(written, expectedSize))
+            while (true) {
+                val count = source.read(buffer)
+                if (count == -1) break
+                if (count == 0) continue
+                destination.write(buffer, 0, count)
+                written += count
+                val speed = meter.record(written)
+                onProgress(written, expectedSize, speed, meter.remainingSeconds(written, expectedSize))
+            }
+            destination.flush()
         }
     }
 
@@ -103,9 +201,18 @@ class SmbUploader(private val context: Context) {
     fun upload(
         settings: NasSettings,
         items: List<IncomingItem>,
-        onProgress: (name: String, index: Int, total: Int, written: Long, expected: Long?) -> Unit
+        onProgress: (Progress) -> Unit
     ): Outcome {
         val successes = mutableListOf<UploadedFile>()
+        val itemSizes = items.map { item ->
+            when (item) {
+                is IncomingItem.SharedText -> item.content.toByteArray(Charsets.UTF_8).size.toLong()
+                is IncomingItem.UriFile -> item.sizeBytes
+            }
+        }
+        val totalExpected = itemSizes.takeIf { sizes -> sizes.all { it != null } }?.sumOf { it ?: 0L }
+        var totalWritten = 0L
+
         return try {
             withShare(settings) { share ->
                 val dir = settings.folder.replace('/', '\\').trim('\\')
@@ -118,7 +225,7 @@ class SmbUploader(private val context: Context) {
                             is IncomingItem.SharedText -> item.content.toByteArray(Charsets.UTF_8)
                             is IncomingItem.UriFile -> null
                         }
-                        val expected = bytes?.size?.toLong() ?: (item as IncomingItem.UriFile).sizeBytes
+                        val expected = itemSizes[index]
                         val input = when (item) {
                             is IncomingItem.SharedText -> ByteArrayInputStream(bytes!!)
                             is IncomingItem.UriFile -> context.contentResolver.openInputStream(item.uri)
@@ -136,16 +243,36 @@ class SmbUploader(private val context: Context) {
                                 target.outputStream.use { dest ->
                                     val buffer = ByteArray(64 * 1024)
                                     var written = 0L
-                                    onProgress(item.displayName, index + 1, items.size, 0L, expected)
+                                    val baseWritten = totalWritten
+                                    val meter = TransferMeter()
+
+                                    fun emit(currentWritten: Long, speed: Double) {
+                                        onProgress(
+                                            Progress(
+                                                name = item.displayName,
+                                                index = index + 1,
+                                                total = items.size,
+                                                written = currentWritten,
+                                                expected = expected,
+                                                totalWritten = baseWritten + currentWritten,
+                                                totalExpected = totalExpected,
+                                                bytesPerSecond = speed,
+                                                secondsRemaining = meter.remainingSeconds(currentWritten, expected)
+                                            )
+                                        )
+                                    }
+
+                                    emit(0L, 0.0)
                                     while (true) {
                                         val count = source.read(buffer)
                                         if (count == -1) break
                                         if (count == 0) continue
                                         dest.write(buffer, 0, count)
                                         written += count
-                                        onProgress(item.displayName, index + 1, items.size, written, expected)
+                                        emit(written, meter.record(written))
                                     }
                                     dest.flush()
+                                    totalWritten += written
                                 }
                             }
                         }

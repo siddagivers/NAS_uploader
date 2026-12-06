@@ -1,10 +1,10 @@
-NAS Uploader v1.2.3 (version code 6)
+NAS Uploader v1.3.0 (version code 7)
 
-Removes automatic Telegram launch, the upload-screen Telegram button and the
-"Offer Telegram after successful upload" setting. Successful uploads stay in the app.
-NAS SMB uploads, progress, retry, file browsing and Copy uploaded addresses remain.
-Existing NAS settings and encrypted credentials are preserved; the legacy Telegram
-preference is ignored.
+Adds live transfer speed and estimated remaining time to upload and download
+status. The NAS file browser now lists files newest-modified first. Tap a file
+to open it as before; long-press a file to download it to a folder chosen in
+Settings. The download folder uses Android's Storage Access Framework, so the
+app does not request all-files storage permission.
 
 Uses the existing persistent-signing workflow and pinned certificate. Older
 debug-signed installations still require a one-time reinstall; record NAS settings

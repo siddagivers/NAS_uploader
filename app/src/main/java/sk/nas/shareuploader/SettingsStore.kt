@@ -18,7 +18,8 @@ data class NasSettings(
     val domain: String = "",
     val share: String = "hdd",
     val folder: String = "copy",
-    val baseUrl: String = ""
+    val baseUrl: String = "",
+    val downloadFolder: String = ""
 ) {
     fun isReady() = host.isNotBlank() && username.isNotBlank() && password.isNotEmpty() && share.isNotBlank()
 
@@ -41,6 +42,16 @@ data class NasSettings(
                 return "HTTP link base must be a http(s) URL without query, fragment or credentials."
             }
         }
+        if (downloadFolder.isNotBlank()) {
+            val scheme = try {
+                android.net.Uri.parse(downloadFolder.trim()).scheme
+            } catch (_: Exception) {
+                null
+            }
+            if (scheme !in listOf("content", "file")) {
+                return "Choose a download folder in Settings using the folder picker."
+            }
+        }
         return null
     }
 }
@@ -56,7 +67,8 @@ class SettingsStore(private val context: Context) {
         domain = prefs.getString("domain", "") ?: "",
         share = prefs.getString("share", "hdd") ?: "hdd",
         folder = prefs.getString("folder", "copy") ?: "copy",
-        baseUrl = prefs.getString("baseUrl", "") ?: ""
+        baseUrl = prefs.getString("baseUrl", "") ?: "",
+        downloadFolder = prefs.getString("downloadFolder", "") ?: ""
     )
 
     fun save(value: NasSettings) {
@@ -71,6 +83,7 @@ class SettingsStore(private val context: Context) {
             .putString("share", value.share.trim())
             .putString("folder", value.folder.replace('/', '\\').trim('\\'))
             .putString("baseUrl", value.baseUrl.trim().trimEnd('/'))
+            .putString("downloadFolder", value.downloadFolder.trim())
             .commit()) { "Could not store NAS settings." }
     }
 
